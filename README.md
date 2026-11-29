@@ -17,7 +17,7 @@ use one usb monitor at a time. close it for an upload, then reopen it and send `
 - valid gps date and time are used to check the tls certificate before connecting
 - capture starts at boot. stopping capture leaves the gps receiver running and lets queued fixes finish uploading
 
-## bench test
+## test
 
 open the usb serial monitor at 115200 baud and send these commands with a newline. the same commands work in the web app over hive mq.
 
@@ -33,30 +33,6 @@ open the usb serial monitor at 115200 baud and send these commands with a newlin
 check for `gps=receiving` in `status`. indoors the gps can send packets before it has enough satellite signal for a fix. try a window or a clear view of the sky, and wait for `utc_valid=1` and `position=1` before starting the five-minute test.
 once a fix is available, send `location` to print coordinates over usb. the web app receives fixes after mqtt is configured and connected.
 
-## web app and hive mq
-
-serve the panel from the repo with `python3 -m http.server 8765 --bind 127.0.0.1 --directory web-app` and open `http://127.0.0.1:8765`.
-use the hive mq cluster hostname and tls port 8883 in the tracker config. use the cluster's websocket url in the web app, usually `wss://<cluster-host>:8884/mqtt`.
-for a live test, look for `lte data ready`, `utc_valid=1` and `mqtt connected` on usb. send `ping` from the web app and check for a `pong` reply from the tracker.
-connect the web app before running the capture, then click **download last 5 min csv** when capture stops.
-
-### local docker bench
-
-start hive mq community edition on loopback for panel tests with sample gps rows. on macos with the dedicated colima profile, use:
-
-```sh
-colima start --profile tracker --activate=false
-docker --context colima-tracker run -d --name tracker-hivemq \
-  -p 127.0.0.1:1883:1883 -p 127.0.0.1:8001:8001 \
-  --mount "type=bind,src=$PWD/broker/config.xml,dst=/opt/hivemq/conf/config.xml,readonly" \
-  hivemq/hivemq-ce:2026.5
-```
-
-use `ws://127.0.0.1:8001/mqtt` from the local web panel with empty credentials. the firmware over lte needs the remote tls broker configured above.
-
-on localhost, the panel defaults to the native hive mq listener at `ws://127.0.0.1:8002/mqtt`. an optional gitignored `web-app/broker.local.json` can supply its `username` and `password`. serve this file only on loopback. deploy the tracked web app files for shared use.
-
-## mqtt topics
 
 the tracker publishes one csv row without a header to `tracker/telemetry`
 
