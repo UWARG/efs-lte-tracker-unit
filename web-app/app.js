@@ -124,7 +124,37 @@ function disconnect(message) {
     byId("toggle").textContent = "Connect";
     STATUS_LINE.textContent = message;
     RESULT.textContent =
-        "Offline preview. Connect to HiveMQ to send commands.";
+        "Offline preview. Connect to the broker to send commands.";
+}
+
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+const LOCAL_BROKER = "ws://127.0.0.1:8002/mqtt";
+
+if (LOOPBACK_HOSTS.includes(location.hostname)) {
+    const brokerField = byId("broker");
+    const usernameField = byId("username");
+    const passwordField = byId("password");
+    let configuredBroker = LOCAL_BROKER;
+    brokerField.value = LOCAL_BROKER;
+
+    // Only prefill the local profile before the operator edits the form.
+    fetch("broker.local.json", { cache: "no-store" })
+        .then((response) => response.ok ? response.json() : null)
+        .then((login) => {
+            if (login && brokerField.value === LOCAL_BROKER &&
+                !usernameField.value && !passwordField.value) {
+                configuredBroker = login.broker || LOCAL_BROKER;
+                brokerField.value = configuredBroker;
+                usernameField.value = login.username;
+                passwordField.value = login.password;
+            }
+        }).catch(() => {});
+
+    brokerField.addEventListener("input", () => {
+        if (brokerField.value !== configuredBroker) {
+            passwordField.value = "";
+        }
+    });
 }
 
 byId("connection").addEventListener("submit", async (event) => {
@@ -143,6 +173,14 @@ byId("connection").addEventListener("submit", async (event) => {
         return;
     }
 
+    const endpoint = new URL(byId("broker").value);
+    const localBench = endpoint.protocol === "ws:" &&
+        LOOPBACK_HOSTS.includes(location.hostname) && LOOPBACK_HOSTS.includes(endpoint.hostname);
+    if (endpoint.protocol !== "wss:" && !localBench) {
+        RESULT.textContent = "Use a wss:// broker URL or a loopback ws:// URL for the local bench.";
+        return;
+    }
+
     const CURRENT_ATTEMPT = ++attempt;
     SETTINGS.disabled = true;
     byId("toggle").textContent = "Cancel";
@@ -152,7 +190,7 @@ byId("connection").addEventListener("submit", async (event) => {
         if (CURRENT_ATTEMPT !== attempt) {
             return;
         }
-        const broker = byId("broker").value;
+        const broker = endpoint.href;
         const username = byId("username").value;
         const viewOnly = byId("view-only").checked;
         const replyTopic = TOPIC.value.trim() + "/reply";
@@ -181,7 +219,7 @@ byId("connection").addEventListener("submit", async (event) => {
                 return;
             }
             byId("toggle").textContent = "Disconnect";
-            STATUS_LINE.textContent = "Connected to HiveMQ";
+            STATUS_LINE.textContent = "Connected to " + endpoint.hostname;
             RESULT.textContent = "Subscribing to the tracker…";
             const topics = viewOnly ? [TELEMETRY_TOPIC] : [replyTopic, TELEMETRY_TOPIC];
             session.subscribe(topics, { qos: 1 }, (error, grants) => {

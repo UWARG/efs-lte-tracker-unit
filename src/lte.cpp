@@ -3,7 +3,6 @@
 
 
 #define TINY_GSM_MODEM_SIM7080
-#define TINY_GSM_DEBUG Serial
 #include <TinyGsmClient.h>
 
 
@@ -28,36 +27,23 @@ static bool initModem() {
 
   // tinygsm sends at and retries for us while the modem finishes booting
   if (!modem.testAT(10000)) {
-    Serial.println("uart check failed");
+    Serial.println("lte modem did not answer on uart1");
     return false;
   }
-  Serial.println("uart check passed");
 
   // init handles echo and error reporting and sim checks without connecting lte data
   if (!modem.init()) {
-    Serial.println("tinygsm init failed");
+    Serial.println("lte modem initialization failed");
     return false;
   }
-
-  Serial.println("tinygsm setup passed");
-  Serial.print("modem: ");
-  Serial.println(modem.getModemInfo());
 
   // init can accept a locked sim so check readiness separately
   const SimStatus sim = modem.getSimStatus();
-  if (sim == SIM_READY) {
-    Serial.println("sim ready");
-  } else if (sim == SIM_LOCKED) {
-    Serial.println("sim locked");
-    return false;
-  } else {
-    Serial.println("sim not ready");
+  if (sim != SIM_READY) {
+    Serial.println(sim == SIM_LOCKED ? "lte sim locked" : "lte sim not ready");
     return false;
   }
 
-  // show the signal before waiting so we have something useful if registration fails
-  Serial.print("signal quality ");
-  Serial.println(modem.getSignalQuality());
   return true;
 }
 
@@ -80,23 +66,18 @@ bool lteSetup(const char *apn) {
   }
 
   // registration checks the carrier connection without opening a data session
-  Serial.println("waiting for network registration");
+  Serial.printf("lte registering, signal=%d\n", modem.getSignalQuality());
   if (!modem.waitForNetwork(networkTimeoutMs)) {
-    Serial.println("network registration timed out");
+    Serial.println("lte registration timed out");
     return false;
   }
-  Serial.println("registered on network");
-
 
   // registration alone is not enough to send data
-  Serial.println("opening cellular data");
   if (!modem.isGprsConnected() && (!modem.gprsConnect(apn) || !modem.isGprsConnected())) {
-    Serial.println("cellular data check failed");
+    Serial.println("lte data session failed");
     return false;
   }
 
-  Serial.print("ip address ");
-  Serial.println(modem.localIP());
   Serial.println("lte data ready");
   return true;
 }

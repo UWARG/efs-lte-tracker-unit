@@ -28,7 +28,6 @@ enum ubx_msg_class {
 
 enum ubx_msg_id {
     UBX_NAV_PVT_MSG_ID = 0x07,
-    UBX_NAV_SAT_MSG_ID = 0x35,
     UBX_CFG_VALSET_MSG_ID = 0x8a,
     UBX_ACK_ACK_MSG_ID = 0x01,
     UBX_ACK_NAK_MSG_ID = 0x00

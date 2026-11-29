@@ -74,3 +74,4 @@ Testing/
 .vscode
 
 /include/mqtt_config.h
+/web-app/broker.local.json

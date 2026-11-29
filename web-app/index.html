@@ -113,7 +113,7 @@
                 <button type="button" data-command="capture5">Capture for 5 min</button>
             </div>
             <output id="result" aria-live="polite">
-                Offline preview. Connect to HiveMQ to send commands.
+                Offline preview. Connect to the broker to send commands.
             </output>
         </section>
         <section aria-labelledby="telemetry">
@@ -122,13 +122,14 @@
             <output id="latest">Connect to receive GPS data.</output>
         </section>
         <details>
-            <summary>HiveMQ connection</summary>
+            <summary>MQTT connection</summary>
             <form id="connection">
                 <fieldset id="settings">
                     <label>
                         WebSocket URL
-                        <input id="broker" type="url" pattern="wss://.+"
-                            placeholder="wss://cluster.hivemq.cloud:8884/mqtt"
+                        <input id="broker" type="url"
+                            value="wss://icb9161f.ala.us-east-1.emqxsl.com:8084/mqtt"
+                            placeholder="wss://broker.example.com:8084/mqtt"
                             required
                         >
                     </label>

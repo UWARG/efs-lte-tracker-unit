@@ -6,7 +6,7 @@
 HardwareSerial &gpsExternalSerial = Serial0;
 
 ubxFrame_t * getUbxConfigFrame(ubx_config_data_key key, uint8_t * data, uint16_t size) {
-    // Setup config message to set UART1 protocol to UBX
+    // configure the receiver's uart protocol using ubx
     ubxFrame_t * configFrame = new ubxFrame_t{};
     configFrame->prea1 = UBX_PREA_1;
     configFrame->prea2 = UBX_PREA_2;    
@@ -63,37 +63,19 @@ bool configGpsExternal() {
     ubxFrame_t * disableNmeaFrame = getUbxConfigFrame(CFG_UART1OUTPROT_NMEA_KEY, &frameData[2], 1);
     ubxFrame_t * messages[] = {enableUbxFrame, enableNavPvtFrame, disableNmeaFrame};
     size_t msgCnt = 3;
-    ubx_ack_msg ackMsg;
     bool success = true;
 
-    // For each frame:
-    // 1. Send message to sensor
-    // 2. Wait for a response (ack or nak)
-    //   - If nak send again and signal that nak happened
-    //   - If ack, move to next msg to send
-    //   - If no response, send msg again and signal no response happened
-    for(int i = 0; i < msgCnt; i++) {
-        int retryCnt = 0;
-        do {
+    // retry each config packet before reporting a receiver error
+    for (size_t i = 0; i < msgCnt; ++i) {
+        ubx_ack_msg ackMsg = UBX_ACK_TIMEOUT;
+        for (int attempt = 0; attempt < 3 && ackMsg != UBX_ACK_RECEIVED; ++attempt) {
             sendMsgToGPS(messages[i]);
             ackMsg = getUbxAck(UBX_CFG_VALSET_MSG_CLASS, UBX_CFG_VALSET_MSG_ID);
-            switch(ackMsg) {
-                case UBX_ACK_TIMEOUT:
-                    Serial.println("Ack timed out. Sending same message again...");
-                    retryCnt++;
-                    break;
-                case UBX_NAK_RECEIVED:
-                    Serial.println("NAK received. Sending same message again...");
-                    retryCnt++;
-                    break;
-                case UBX_ACK_RECEIVED:
-                    Serial.println("ACK received. Move to next message");
-                    break;
-            }
-        } while(ackMsg != UBX_ACK_RECEIVED && retryCnt < 3);
+        }
 
-        if(retryCnt >= 3) {
-            Serial.println("Failure to configure UBX UART");
+        if (ackMsg != UBX_ACK_RECEIVED) {
+            Serial.printf("gps config step %u failed: %s\n", static_cast<unsigned>(i + 1),
+                          ackMsg == UBX_NAK_RECEIVED ? "receiver rejected it" : "no receiver reply");
             success = false;
             break;
         }
@@ -104,14 +86,12 @@ bool configGpsExternal() {
         delete messages[i];
     }
 
-    if (success) Serial.println("UBX UART configuration complete");
+    if (success) Serial.println("gps receiver configured");
     return success;
 }
 
 void startGpsExternal() {
     if(!gpsExternalSerial) {
-        // a satellite report can be larger than the default uart receive buffer
-        gpsExternalSerial.setRxBufferSize(1024);
         gpsExternalSerial.begin(GPS_BAUD, SERIAL_8N1, RXD2, TXD2);
     }
 }
@@ -270,46 +250,25 @@ ubxFrame_t * getFrameFromExternalGps(int maxTotalTime) {
 }
 
 ubx_ack_msg getUbxAck(ubx_msg_class msgClass, ubx_msg_id msgId) {
-    // Wait for an ack or nak frame for 1 second max
-    bool continueCheck = true;
-    bool ackReceived = false;
-
-    unsigned long startTime = millis();
+    const unsigned long startTime = millis();
     do {
-        ubxFrame_t * frame = getFrameFromExternalGps(ACK_MSG_TIMEOUT);        
-
-        if(frame->isTimeout) {
-            Serial.println("No data/valid data in buffer, timed out. Attempting check again...");
-        } else if (frame->msgIdentifiers[0] == UBX_ACK_NAK_MSG_CLASS && frame->msgIdentifiers[1] == UBX_ACK_NAK_MSG_ID) {
-            if(frame->length != 2) {
-                Serial.println("Invalid payload length for NAK msg. Discarding frame and attempting check again..."); 
-            } else if(frame->payload[0] == msgClass && frame->payload[1] == msgId) {
-                Serial.println("NAK message received"); 
-                ackReceived = false;
-                continueCheck = false;
+        ubxFrame_t * frame = getFrameFromExternalGps(ACK_MSG_TIMEOUT);
+        ubx_ack_msg result = UBX_ACK_TIMEOUT;
+        if (!frame->isTimeout && frame->length == 2 &&
+            frame->msgIdentifiers[0] == UBX_ACK_ACK_MSG_CLASS &&
+            frame->payload[0] == msgClass && frame->payload[1] == msgId) {
+            if (frame->msgIdentifiers[1] == UBX_ACK_ACK_MSG_ID) {
+                result = UBX_ACK_RECEIVED;
+            } else if (frame->msgIdentifiers[1] == UBX_ACK_NAK_MSG_ID) {
+                result = UBX_NAK_RECEIVED;
             }
-        } else if (frame->msgIdentifiers[0] == UBX_ACK_ACK_MSG_CLASS && frame->msgIdentifiers[1] == UBX_ACK_ACK_MSG_ID) {
-            if(frame->length != 2) {
-                Serial.println("Invalid payload length for ACK msg. Discarding frame and attempting check again..."); 
-            } else if(frame->payload[0] == msgClass && frame->payload[1] == msgId) {
-                Serial.println("ACK message received"); 
-                ackReceived = true;
-                continueCheck = false;
-            }
-        } else {
-            Serial.println("Message that is neither an ACK or NAK received. Discarding frame and attempting check again..."); 
         }
-
         delete frame;
-    } while(millis() - startTime < ACK_MSG_TIMEOUT && continueCheck); // Max time ACK/NAK takes is 1 second
-
-    if(!continueCheck) {
-        if(ackReceived) return UBX_ACK_RECEIVED;
-        else return UBX_NAK_RECEIVED;
-    } else {
-        Serial.println("Function timed out. No ACK/NAK received");
-        return UBX_ACK_TIMEOUT;
-    }
+        if (result != UBX_ACK_TIMEOUT) {
+            return result;
+        }
+    } while (millis() - startTime < ACK_MSG_TIMEOUT);
+    return UBX_ACK_TIMEOUT;
 }
 
 gps_data_t processNavPvtFrame(ubxFrame_t * frame) { 
@@ -348,7 +307,7 @@ gps_data_t processNavPvtFrame(ubxFrame_t * frame) {
     static unsigned long lastReport = 0;
     const int flags = (frame->payload[11] & 0x03) | (data.gnssFixOK ? 4 : 0) |
                       (data.positionValid ? 8 : 0);
-    if (flags != lastFlags || (data.isInvalid && millis() - lastReport >= 5000)) {
+    if (flags != lastFlags || (data.isInvalid && millis() - lastReport >= 30000)) {
         Serial.printf("gps nav-pvt date=%d time=%d fix_ok=%d position=%d fix_type=%u satellites_used=%u\n",
                       validDate, validTime, data.gnssFixOK, data.positionValid, data.fixType, data.numSV);
         lastFlags = flags;
@@ -387,34 +346,9 @@ gps_data_t processNavPvtFrame(ubxFrame_t * frame) {
     return data;
 }
 
-static void logSatelliteSignals(const ubxFrame_t &frame) {
-    constexpr uint16_t headerSize = 8;
-    constexpr uint16_t satelliteSize = 12;
-    if (frame.length < headerSize || frame.payload[4] != 1) {
-        return;
-    }
-    const unsigned int satellites = frame.payload[5];
-    if (frame.length != headerSize + satelliteSize * satellites) {
-        return;
-    }
-
-    // count measured signals even when the receiver has no navigation fix
-    unsigned int signals = 0;
-    unsigned int strongest = 0;
-    for (unsigned int i = 0; i < satellites; ++i) {
-        const unsigned int strength = frame.payload[headerSize + i * satelliteSize + 2];
-        if (strength > 0) {
-            ++signals;
-            strongest = strength > strongest ? strength : strongest;
-        }
-    }
-    Serial.printf("gps signals=%u strongest_dbhz=%u\n", signals, strongest);
-}
-
 void gpsExternalTask(void *parameters) {
     uint32_t command = STOP_TRACKING;
-    unsigned long lastSatPoll = 0;
-    bool waitingForSatReport = false;
+    bool readTimedOut = false;
     QueueHandle_t gpsToLTEQueue = ((gpsExternalDataQueues_t *)parameters)->gpsToLTEQueue;
     QueueHandle_t gpsToSDCardQueue = ((gpsExternalDataQueues_t *)parameters)->gpsToSDCardQueue;
     
@@ -423,51 +357,31 @@ void gpsExternalTask(void *parameters) {
             case STOP_TRACKING:
                 // Wait for RUN_TRACKING command from main
                 if(xTaskNotifyWait(0x00, ULONG_MAX, &command, portMAX_DELAY) && command == RUN_TRACKING) {
-                    Serial.println("Run tracking command received!");
                     startGpsExternal();
-                    bool configSuccess = configGpsExternal();
-                    if(!configSuccess) {
-                        Serial.println("Could not configure GPS sensor. Returning to STOP_TRACKING mode");
+                    readTimedOut = false;
+                    if (!configGpsExternal()) {
                         command = STOP_TRACKING;
-                    } else {
-                        Serial.println("Successfully started RUN_TRACKING");
                     }
                 }
                 break;
             case RUN_TRACKING:
-                if (millis() - lastSatPoll >= 5000) {
-                    if (waitingForSatReport) {
-                        Serial.println("gps satellite report unavailable");
-                    }
-                    // ubx-nav-sat poll with an empty payload and its checksum
-                    constexpr uint8_t satPoll[] = {
-                        UBX_PREA_1, UBX_PREA_2, UBX_NAV_PVT_MSG_CLASS, UBX_NAV_SAT_MSG_ID,
-                        0, 0, 0x36, 0xa3,
-                    };
-                    gpsExternalSerial.write(satPoll, sizeof(satPoll));
-                    waitingForSatReport = true;
-                    lastSatPoll = millis();
-                }
-
                 // Get GPS frame from UART stream
                 ubxFrame_t * frame = getFrameFromExternalGps(GPS_MSG_TIMEOUT);
 
                 // Check if frame was successfully read
                 if(frame->isTimeout) {
-                    Serial.println("Frame read timed out! Can't process frame.");
-                } else if (frame->msgIdentifiers[0] == UBX_NAV_PVT_MSG_CLASS &&
-                           frame->msgIdentifiers[1] == UBX_NAV_SAT_MSG_ID) {
-                    waitingForSatReport = false;
-                    logSatelliteSignals(*frame);
+                    if (!readTimedOut) {
+                        Serial.println("gps waiting for receiver packets");
+                        readTimedOut = true;
+                    }
                 } else {
+                    readTimedOut = false;
                     // If frame was successfully read, process it
                     gps_data_t * data = new gps_data_t;
                     *data = processNavPvtFrame(frame);
 
                     // If data is valid, send to LTE and SD card queues
-                    if(!data->isNatPvtMsg) {
-                        Serial.println("Not a NAV-PVT-MSG frame, ignored frame.");
-                    } else if (frame->length == 92) {
+                    if (data->isNatPvtMsg && frame->length == 92) {
                         // Add item to LTE queue if there is space
                         // If there isn't space, delete oldest value, add new value
                         if(xQueueSend(gpsToLTEQueue, data, 0) != pdPASS) {

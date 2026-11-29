@@ -70,8 +70,17 @@ void retryConnection() {
 }
 
 bool connectBroker() {
+  static bool waitingForUtc = false;
   const uint32_t utcNow = telemetryUtcNow();
-  if (utcNow == 0 || millis() - lastConnectAttempt < connectWaitMs) {
+  if (utcNow == 0) {
+    if (!waitingForUtc) {
+      Serial.println("mqtt waiting for valid gps utc");
+      waitingForUtc = true;
+    }
+    return false;
+  }
+  waitingForUtc = false;
+  if (millis() - lastConnectAttempt < connectWaitMs) {
     return false;
   }
 
@@ -103,7 +112,7 @@ bool connectBroker() {
 
 bool mqttSetup(Client &client) {
   if (!*mqttHost || !mqttPort || !*mqttClientId || !*mqttUsername || !*mqttPassword || !*mqttCa) {
-    Serial.println("mqtt settings missing");
+    Serial.println("mqtt disabled: fill in include/mqtt_config.h and rebuild");
     return false;
   }
   // esp sslclient stores the hostname in a 64 byte buffer

@@ -42,16 +42,24 @@ static void readSerialCommands() {
 
 static void logGpsFixes(void *) {
   uint32_t lastDropped = 0;
+  unsigned long lastDropReport = 0;
   gps_data_t fix;
   for (;;) {
     readSerialCommands();
     if (xQueueReceive(gpsQueues.gpsToLTEQueue, &fix, pdMS_TO_TICKS(100)) == pdPASS) {
       telemetryAppend(fix);
+      if (Serial && !fix.isInvalid) {
+        Serial.printf("gps %04d-%02d-%02dT%02d:%02d:%02dZ lat=%.7f lon=%.7f pdop=%.2f\n",
+                      fix.year, fix.month, fix.day, fix.hour, fix.min, fix.second,
+                      fix.lat, fix.lon, fix.pdop);
+      }
     }
     const uint32_t dropped = telemetryDropped();
-    if (dropped != lastDropped) {
+    const unsigned long now = millis();
+    if (dropped != lastDropped && (lastDropReport == 0 || now - lastDropReport >= 30000)) {
       Serial.printf("gps fixes expired before upload %lu\n", static_cast<unsigned long>(dropped));
       lastDropped = dropped;
+      lastDropReport = now;
     }
   }
 }
@@ -82,6 +90,7 @@ static void startGpsLogging() {
 }
 
 void setup() {
+  // the usb monitor is separate from the gps and modem uarts
   Serial.begin(115200);
 
   if (!telemetryBegin()) {
@@ -96,9 +105,6 @@ void setup() {
   }
 
   mqttReady = mqttSetup(lteClient());
-  if (!mqttReady) {
-    Serial.println("mqtt disabled; fill in include/mqtt_config.h and rebuild");
-  }
 }
 
 void loop() {
