@@ -14,6 +14,8 @@
 namespace {
 constexpr char telemetryTopic[] = "tracker/telemetry";
 constexpr char ackTopic[] = "tracker/telemetry/ack";
+constexpr char commandTopic[] = "efs-lte-tracker/commands";
+constexpr char replyTopic[] = "efs-lte-tracker/commands/reply";
 constexpr unsigned long connectRetryMs = 2000;
 constexpr unsigned long maxConnectRetryMs = 30000;
 constexpr unsigned long ackRetryMs = 5000;
@@ -30,8 +32,20 @@ unsigned long lastPublish = 0;
 unsigned long ackWaitMs = 0;
 TelemetryRecord pending{};
 bool ackReceived = false;
+QueueHandle_t commands = nullptr;
+using Command = char[24];
 
-void receiveAck(MQTTClient *, char topic[], char payload[], int length) {
+void receiveMessage(MQTTClient *, char topic[], char payload[], int length) {
+  if (strcmp(topic, commandTopic) == 0 && length > 0 &&
+      length < static_cast<int>(sizeof(Command)) && !memchr(payload, '\0', length)) {
+    Command command{};
+    memcpy(command, payload, length);
+    if (xQueueSend(commands, command, 0) != pdPASS) {
+      Serial.println("mqtt command queue full");
+    }
+    return;
+  }
+
   const size_t idLength = strlen(pending.id);
   if (idLength != 0 && strcmp(topic, ackTopic) == 0 &&
       static_cast<int>(idLength) == length && memcmp(payload, pending.id, idLength) == 0) {
@@ -72,8 +86,8 @@ bool connectBroker() {
 
   // tls is already connected so mqtt can start its session on that socket
   if (!mqtt.connect(mqttClientId, mqttUsername, mqttPassword, true) ||
-      !mqtt.subscribe(ackTopic, 1)) {
-    Serial.printf("mqtt connection or ack subscription failed %d %d\n",
+      !mqtt.subscribe(ackTopic, 1) || !mqtt.subscribe(commandTopic, 1)) {
+    Serial.printf("mqtt connection or subscription failed %d %d\n",
                   static_cast<int>(mqtt.lastError()), static_cast<int>(mqtt.returnCode()));
     tls.stop();
     retryConnection();
@@ -97,6 +111,11 @@ bool mqttSetup(Client &client) {
     Serial.println("mqtt hostname too long");
     return false;
   }
+  commands = xQueueCreate(8, sizeof(Command));
+  if (!commands) {
+    Serial.println("mqtt command queue unavailable");
+    return false;
+  }
 
   tls.setClient(&client);
   tls.setCACert(mqttCa);
@@ -107,7 +126,7 @@ bool mqttSetup(Client &client) {
   tls.setTimeout(10);
   mqtt.begin(tls);
   mqtt.setOptions(30, true, 5000);
-  mqtt.onMessageAdvanced(receiveAck);
+  mqtt.onMessageAdvanced(receiveMessage);
   transport = &client;
   return true;
 }
@@ -133,6 +152,19 @@ void mqttLoop() {
   if (!connected) {
     retryConnection();
     return;
+  }
+
+  // publish outside the callback because mqtt can receive messages during a publish
+  Command command;
+  for (UBaseType_t count = uxQueueMessagesWaiting(commands); count > 0; --count) {
+    if (xQueueReceive(commands, command, 0) == pdPASS) {
+      char reply[160];
+      telemetryCommand(command, reply, sizeof(reply));
+      if (!mqtt.publish(replyTopic, reply, false, 1)) {
+        retryConnection();
+        return;
+      }
+    }
   }
 
   const unsigned long now = millis();

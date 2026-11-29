@@ -28,6 +28,7 @@ enum ubx_msg_class {
 
 enum ubx_msg_id {
     UBX_NAV_PVT_MSG_ID = 0x07,
+    UBX_NAV_SAT_MSG_ID = 0x35,
     UBX_CFG_VALSET_MSG_ID = 0x8a,
     UBX_ACK_ACK_MSG_ID = 0x01,
     UBX_ACK_NAK_MSG_ID = 0x00
@@ -46,7 +47,7 @@ enum ubx_config_data_value {
 };
 
 typedef struct gpsExternalDataParams {
-  // Queues for outputing GPS data
+  // the lte queue receives nav-pvt samples, including time-only samples
   QueueHandle_t gpsToLTEQueue = NULL;
   QueueHandle_t gpsToSDCardQueue = NULL;
 } gpsExternalDataQueues_t;
@@ -59,7 +60,10 @@ enum gpsExternalCommand {
 typedef struct gps_data {
     double lon; // Scale: 1e-7 degrees
     double lat; // Scale: 1e-7 degrees
-    bool gnssFixOK; // Is position valid
+    bool gnssFixOK;
+    bool positionValid;
+    uint8_t fixType;
+    uint8_t numSV;
 
     // Time format: UTC
     uint16_t year;

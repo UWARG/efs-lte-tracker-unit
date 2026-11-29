@@ -110,6 +110,8 @@ bool configGpsExternal() {
 
 void startGpsExternal() {
     if(!gpsExternalSerial) {
+        // a satellite report can be larger than the default uart receive buffer
+        gpsExternalSerial.setRxBufferSize(1024);
         gpsExternalSerial.begin(GPS_BAUD, SERIAL_8N1, RXD2, TXD2);
     }
 }
@@ -179,7 +181,9 @@ ubxFrame_t * getFrameFromExternalGps(int maxTotalTime) {
     unsigned long startTime = millis();
     unsigned long lastReadTime = millis();
     while (currState != PROCESS_FRAME) { // Run until frame ready to be processed OR until processesing times out
-        if(millis() - lastReadTime >= READ_TIMEOUT || millis() - startTime >= maxTotalTime) {
+        // a one-hertz receiver can be quiet between packets for longer than the byte timeout
+        if(millis() - startTime >= maxTotalTime ||
+           (currState != WAIT_PREAMBLE_1 && millis() - lastReadTime >= READ_TIMEOUT)) {
             frame->isTimeout = true;
             break;
         } else if(gpsExternalSerial.available() > 0) {
@@ -220,7 +224,7 @@ ubxFrame_t * getFrameFromExternalGps(int maxTotalTime) {
                     if(buffIndx == 6) {
                         std::memcpy(&frame->length, tempBuf, 2); // Copy length into frame struct
                         frame->payload = new uint8_t[frame->length]; // Allocate space for payload
-                        currState = GET_DATA;
+                        currState = frame->length ? GET_DATA : GET_CHECKSUM_A;
                         // Cleanup tempBuf
                         std::memset(tempBuf, 0, 2);
                     }
@@ -243,17 +247,15 @@ ubxFrame_t * getFrameFromExternalGps(int maxTotalTime) {
                 case GET_CHECKSUM_B:
                     frame->ckB = incomingBuff;
 
-                    // Calculate and check checksums
-                    bool validChecksums = isChecksumsValid(frame);
-
-                    // Check checksums
-                    if(validChecksums) {
+                    if(isChecksumsValid(frame)) {
                         currState = PROCESS_FRAME;
                     } else {
                         buffIndx = 0;
                         resetFrame(frame);
                         currState = WAIT_PREAMBLE_1;
                     }
+                    break;
+                case PROCESS_FRAME:
                     break;
             }
             lastReadTime = millis();
@@ -329,17 +331,28 @@ gps_data_t processNavPvtFrame(ubxFrame_t * frame) {
         return data;
     }
     
-    // Check if time and date received are invalid
-    data.isValidTime = (frame->payload[11] & 0x03) == 0x03; // Get 0th and 1st bit of 11th byte (validDate and validTime)
-    data.gnssFixOK = (frame->payload[21] & 0x01) == 0x01; // Get 0th bit of 21st byte (gnssFixOK)
-    if(!data.isValidTime || !data.gnssFixOK) {
-        if(!data.isValidTime) {
-            Serial.println("Invalid time");
-        } else{
-            Serial.println("Invalid GNSS fix");
-        }
-        data.isInvalid = true;
-        return data;
+    // keep utc available for tls even when the receiver has no position fix
+    const bool validDate = (frame->payload[11] & 0x01) != 0;
+    const bool validTime = (frame->payload[11] & 0x02) != 0;
+    data.isValidTime = validDate && validTime;
+    data.gnssFixOK = (frame->payload[21] & 0x01) != 0;
+    data.fixType = frame->payload[20];
+    data.numSV = frame->payload[23];
+    // a time-only fix can set gnssFixOK without providing a position
+    data.positionValid = data.gnssFixOK && data.fixType >= 2 && data.fixType <= 4 &&
+                         (frame->payload[78] & 0x01) == 0;
+    data.isInvalid = !data.isValidTime || !data.positionValid;
+
+    // show the receiver flags on startup and while waiting for a fix
+    static int lastFlags = -1;
+    static unsigned long lastReport = 0;
+    const int flags = (frame->payload[11] & 0x03) | (data.gnssFixOK ? 4 : 0) |
+                      (data.positionValid ? 8 : 0);
+    if (flags != lastFlags || (data.isInvalid && millis() - lastReport >= 5000)) {
+        Serial.printf("gps nav-pvt date=%d time=%d fix_ok=%d position=%d fix_type=%u satellites_used=%u\n",
+                      validDate, validTime, data.gnssFixOK, data.positionValid, data.fixType, data.numSV);
+        lastFlags = flags;
+        lastReport = millis();
     }
 
     // Get date
@@ -374,8 +387,34 @@ gps_data_t processNavPvtFrame(ubxFrame_t * frame) {
     return data;
 }
 
+static void logSatelliteSignals(const ubxFrame_t &frame) {
+    constexpr uint16_t headerSize = 8;
+    constexpr uint16_t satelliteSize = 12;
+    if (frame.length < headerSize || frame.payload[4] != 1) {
+        return;
+    }
+    const unsigned int satellites = frame.payload[5];
+    if (frame.length != headerSize + satelliteSize * satellites) {
+        return;
+    }
+
+    // count measured signals even when the receiver has no navigation fix
+    unsigned int signals = 0;
+    unsigned int strongest = 0;
+    for (unsigned int i = 0; i < satellites; ++i) {
+        const unsigned int strength = frame.payload[headerSize + i * satelliteSize + 2];
+        if (strength > 0) {
+            ++signals;
+            strongest = strength > strongest ? strength : strongest;
+        }
+    }
+    Serial.printf("gps signals=%u strongest_dbhz=%u\n", signals, strongest);
+}
+
 void gpsExternalTask(void *parameters) {
     uint32_t command = STOP_TRACKING;
+    unsigned long lastSatPoll = 0;
+    bool waitingForSatReport = false;
     QueueHandle_t gpsToLTEQueue = ((gpsExternalDataQueues_t *)parameters)->gpsToLTEQueue;
     QueueHandle_t gpsToSDCardQueue = ((gpsExternalDataQueues_t *)parameters)->gpsToSDCardQueue;
     
@@ -396,12 +435,30 @@ void gpsExternalTask(void *parameters) {
                 }
                 break;
             case RUN_TRACKING:
+                if (millis() - lastSatPoll >= 5000) {
+                    if (waitingForSatReport) {
+                        Serial.println("gps satellite report unavailable");
+                    }
+                    // ubx-nav-sat poll with an empty payload and its checksum
+                    constexpr uint8_t satPoll[] = {
+                        UBX_PREA_1, UBX_PREA_2, UBX_NAV_PVT_MSG_CLASS, UBX_NAV_SAT_MSG_ID,
+                        0, 0, 0x36, 0xa3,
+                    };
+                    gpsExternalSerial.write(satPoll, sizeof(satPoll));
+                    waitingForSatReport = true;
+                    lastSatPoll = millis();
+                }
+
                 // Get GPS frame from UART stream
                 ubxFrame_t * frame = getFrameFromExternalGps(GPS_MSG_TIMEOUT);
 
                 // Check if frame was successfully read
                 if(frame->isTimeout) {
                     Serial.println("Frame read timed out! Can't process frame.");
+                } else if (frame->msgIdentifiers[0] == UBX_NAV_PVT_MSG_CLASS &&
+                           frame->msgIdentifiers[1] == UBX_NAV_SAT_MSG_ID) {
+                    waitingForSatReport = false;
+                    logSatelliteSignals(*frame);
                 } else {
                     // If frame was successfully read, process it
                     gps_data_t * data = new gps_data_t;
@@ -410,9 +467,7 @@ void gpsExternalTask(void *parameters) {
                     // If data is valid, send to LTE and SD card queues
                     if(!data->isNatPvtMsg) {
                         Serial.println("Not a NAV-PVT-MSG frame, ignored frame.");
-                    } else if (data->isInvalid) {
-                        Serial.println("Invalid data! Did not add to queue.");
-                    } else {
+                    } else if (frame->length == 92) {
                         // Add item to LTE queue if there is space
                         // If there isn't space, delete oldest value, add new value
                         if(xQueueSend(gpsToLTEQueue, data, 0) != pdPASS) {
@@ -427,9 +482,9 @@ void gpsExternalTask(void *parameters) {
                             //Serial.println("Sent frame to LTE Queue!");
                         }
 
-                        // Add item to SD card queue if there is space
+                        // only send complete fixes to the sd card queue
                         // If there isn't space, delete oldest value, add new value
-                        if(xQueueSend(gpsToSDCardQueue, data, 0) != pdPASS) {
+                        if(!data->isInvalid && xQueueSend(gpsToSDCardQueue, data, 0) != pdPASS) {
                             gps_data_t tempData;
                             xQueueReceive(gpsToSDCardQueue, &tempData, 0);   
                             if(xQueueSend(gpsToSDCardQueue, data, 0) == pdPASS) {

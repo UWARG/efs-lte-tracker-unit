@@ -15,11 +15,37 @@ static bool mqttReady = false;
 static unsigned long lastLteCheckMs = 0;
 static unsigned long lteRetryMs = 0;
 
+static void readSerialCommands() {
+  static char command[24];
+  static size_t length = 0;
+  static bool overflow = false;
+  while (Serial.available()) {
+    const int c = Serial.read();
+    if (c == '\r' || c == '\n') {
+      if (overflow) {
+        Serial.println("unknown command");
+      } else if (length) {
+        command[length] = '\0';
+        char reply[160];
+        telemetryCommand(command, reply, sizeof(reply));
+        Serial.println(reply);
+      }
+      length = 0;
+      overflow = false;
+    } else if (length < sizeof(command) - 1) {
+      command[length++] = c;
+    } else {
+      overflow = true;
+    }
+  }
+}
+
 static void logGpsFixes(void *) {
   uint32_t lastDropped = 0;
   gps_data_t fix;
   for (;;) {
-    if (xQueueReceive(gpsQueues.gpsToLTEQueue, &fix, pdMS_TO_TICKS(1000)) == pdPASS) {
+    readSerialCommands();
+    if (xQueueReceive(gpsQueues.gpsToLTEQueue, &fix, pdMS_TO_TICKS(100)) == pdPASS) {
       telemetryAppend(fix);
     }
     const uint32_t dropped = telemetryDropped();

@@ -13,6 +13,7 @@
 
 namespace {
 constexpr uint32_t retentionSeconds = 310;
+constexpr unsigned long captureDurationMs = 5 * 60 * 1000UL;
 constexpr uint32_t segmentSeconds = 10;
 // keep one extra segment since the window can start partway through a file
 constexpr uint32_t segmentCount = retentionSeconds / segmentSeconds + 1;
@@ -42,6 +43,13 @@ uint32_t ackThrough = 0;
 uint32_t savedAck = 0;
 uint32_t dropped = 0;
 unsigned long long deviceId = 0;
+gps_data latestSample{};
+unsigned long lastSampleMs = 0;
+bool receivedSample = false;
+bool capturing = true;
+bool timedCapture = false;
+unsigned long captureStartedMs = 0;
+uint32_t capturedFixes = 0;
 
 class StoreLock {
  public:
@@ -62,7 +70,7 @@ bool isLeapYear(uint16_t year) {
 }
 
 uint32_t captureTime(const gps_data_t &fix) {
-  if (!fix.isValidTime || !fix.gnssFixOK || fix.isInvalid ||
+  if (!fix.isValidTime ||
       fix.year < 2000 || fix.year > 2105 || fix.month < 1 || fix.month > 12 ||
       fix.hour > 23 || fix.min > 59 || fix.second > 59) {
     return 0;
@@ -91,6 +99,15 @@ uint32_t utcNow() {
     return 0;
   }
   return clockEpoch + (esp_timer_get_time() - clockSetUs) / 1000000;
+}
+
+void expireCapture(unsigned long now) {
+  if (timedCapture && now - captureStartedMs >= captureDurationMs) {
+    capturing = false;
+    timedCapture = false;
+    Serial.printf("five-minute capture complete, fixes=%lu\n",
+                  static_cast<unsigned long>(capturedFixes));
+  }
 }
 
 uint32_t segmentSlot(uint32_t capturedAt) {
@@ -275,20 +292,21 @@ bool telemetryBegin() {
 }
 
 void telemetryAppend(const gps_data &fix) {
-  uint32_t capturedAt = captureTime(fix);
-  if (capturedAt == 0) {
-    return;
-  }
-
   StoreLock lock;
   if (!lock) {
     return;
   }
-  if (capturedAt > utcNow()) {
+  latestSample = fix;
+  lastSampleMs = millis();
+  receivedSample = true;
+  expireCapture(lastSampleMs);
+
+  const uint32_t capturedAt = captureTime(fix);
+  if (capturedAt != 0 && capturedAt > utcNow()) {
     clockEpoch = capturedAt;
     clockSetUs = esp_timer_get_time();
   }
-  if (!storeReady) {
+  if (!storeReady || !capturing || fix.isInvalid || capturedAt == 0) {
     return;
   }
 
@@ -310,6 +328,7 @@ void telemetryAppend(const gps_data &fix) {
   };
   if (storeFix(stored)) {
     lastCapture = capturedAt;
+    ++capturedFixes;
   } else {
     Serial.println("gps flash write failed");
   }
@@ -360,11 +379,56 @@ bool telemetryAcknowledge(const char *id) {
   return true;
 }
 
+void telemetryCommand(const char *command, char *reply, size_t size) {
+  StoreLock lock;
+  if (!lock) {
+    snprintf(reply, size, "tracker unavailable");
+    return;
+  }
+
+  const unsigned long now = millis();
+  expireCapture(now);
+  const bool gpsReceiving = receivedSample && now - lastSampleMs <= 3000;
+  if (strcmp(command, "ping") == 0) {
+    snprintf(reply, size, "pong");
+  } else if (strcmp(command, "start") == 0 || strcmp(command, "capture5") == 0) {
+    const bool timed = strcmp(command, "capture5") == 0;
+    if (!capturing || timed != timedCapture) {
+      capturedFixes = 0;
+      captureStartedMs = now;
+    }
+    capturing = true;
+    timedCapture = timed;
+    snprintf(reply, size, timed ? "five-minute capture active" : "capture active");
+  } else if (strcmp(command, "stop") == 0) {
+    capturing = false;
+    timedCapture = false;
+    snprintf(reply, size, "capture stopped, fixes=%lu", static_cast<unsigned long>(capturedFixes));
+  } else if (strcmp(command, "status") == 0) {
+    const unsigned long remaining = timedCapture ? (captureDurationMs - (now - captureStartedMs) + 999) / 1000 : 0;
+    snprintf(reply, size, "capture=%s remaining_s=%lu fixes=%lu flash=%d gps=%s utc_valid=%d position=%d fix_type=%u satellites_used=%u",
+             timedCapture ? "timed" : (capturing ? "active" : "stopped"), remaining,
+             static_cast<unsigned long>(capturedFixes), storeReady, gpsReceiving ? "receiving" : "waiting",
+             gpsReceiving && latestSample.isValidTime, gpsReceiving && latestSample.positionValid,
+             gpsReceiving ? latestSample.fixType : 0, gpsReceiving ? latestSample.numSV : 0);
+  } else if (strcmp(command, "location") == 0) {
+    if (gpsReceiving && latestSample.positionValid) {
+      snprintf(reply, size, "lat=%.7f lon=%.7f pdop=%.2f", latestSample.lat, latestSample.lon,
+               latestSample.pdop);
+    } else {
+      snprintf(reply, size, "no current gps fix");
+    }
+  } else {
+    snprintf(reply, size, "unknown command");
+  }
+}
+
 uint32_t telemetryDropped() {
   StoreLock lock;
   if (!lock) {
     return 0;
   }
+  expireCapture(millis());
   if (storeReady) {
     prune(utcNow());
   }
